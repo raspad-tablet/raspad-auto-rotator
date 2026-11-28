@@ -49,6 +49,43 @@ class Config(unittest.TestCase):
                          "/run/user/1000/raspad-auto-rotator.lock")
 
 
+class Calibration(unittest.TestCase):
+    def test_parse_offsets(self):
+        self.assertEqual(rotator.parse_offsets("-13497, 31, 0\n"), (-13497, 31, 0))
+        self.assertEqual(rotator.parse_offsets(""), (0, 0, 0))
+        self.assertEqual(rotator.parse_offsets("1, 2"), (0, 0, 0))
+        self.assertEqual(rotator.parse_offsets("a, b, c"), (0, 0, 0))
+
+    def test_offsets_from_a_full_turn(self):
+        # x reads 0.8 g too low, as on a real SHIM; z never sees gravity.
+        samples = [(round(G * math.cos(math.radians(a))) - 13500, round(G * math.sin(math.radians(a))), 300)
+                   for a in range(0, 360, 5)]
+        offsets, measured = rotator.offsets_from_samples(samples, previous=(1, 2, 3))
+        self.assertEqual(measured, [True, True, False])
+        self.assertAlmostEqual(offsets[0], -13500, delta=5)
+        self.assertAlmostEqual(offsets[1], 0, delta=5)
+        self.assertEqual(offsets[2], 3)
+
+    def test_offsets_need_gravity_both_ways(self):
+        quarter = [(round(G * math.cos(math.radians(a))), round(G * math.sin(math.radians(a))), 0)
+                   for a in range(0, 91, 5)]
+        offsets, measured = rotator.offsets_from_samples(quarter, previous=(7, 8, 9))
+        self.assertEqual(measured, [False, False, False])
+        self.assertEqual(offsets, (7, 8, 9))
+
+    def test_offset_makes_rest_position_flat(self):
+        # Real readings of a RasPad 3 on its wedge, 2026-11-28: looks like "-x" raw.
+        raw = (-14614, 3048, -10016)
+        self.assertEqual(rotator.dominant_side(*raw), "-x")
+        corrected = rotator.apply_offsets(raw, (-13497, 31, 0))
+        self.assertEqual(corrected, (-1117, 3017, -10016))
+        self.assertIsNone(rotator.dominant_side(*corrected))
+        self.assertEqual(rotator.dominant_side(*corrected, current="+y"), "+y")
+
+    def test_paths(self):
+        self.assertEqual(rotator.calibration_path({"HOME": "/home/u"}), "/home/u/.config/raspad-auto-rotator/calibration")
+
+
 class Orientation(unittest.TestCase):
     def test_four_axes(self):
         for angle, side in ((0, "+x"), (90, "+y"), (180, "-x"), (270, "-y")):

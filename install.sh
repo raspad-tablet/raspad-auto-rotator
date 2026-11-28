@@ -32,6 +32,7 @@ cat <<MSG
 
 Installed: $PREFIX/bin/raspad-auto-rotator (starts at the next login).
 Check the sensor:    $PREFIX/bin/raspad-auto-rotator status
+Calibrate (once):    $PREFIX/bin/raspad-auto-rotator calibrate
 Find the axes:       $PREFIX/bin/raspad-auto-rotator probe
 Configuration:       $CONFIG_DIR/raspad-auto-rotator/config
 MSG

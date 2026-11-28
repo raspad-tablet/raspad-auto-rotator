@@ -9,6 +9,7 @@ writes by itself).
 
 Commands:
   run            watch the sensor and rotate (default; started at login)
+  calibrate      measure the offsets of the sensor (turn the tablet when asked)
   probe          print the readings and the axis that feels gravity, to set "orientations"
   lock | unlock  stop / resume rotating (the running instance reads the lock file)
   status         show configuration, lock and the current reading
@@ -56,6 +57,10 @@ def config_path(env=os.environ):
     return env.get("RASPAD_ROTATOR_CONFIG") or os.path.join(config_dir(env), "config")
 
 
+def calibration_path(env=os.environ):
+    return os.path.join(os.path.dirname(config_path(env)), "calibration")
+
+
 def lock_path(env=os.environ):
     base = env.get("XDG_RUNTIME_DIR") or config_dir(env)
     return os.path.join(base, "raspad-auto-rotator.lock")
@@ -99,6 +104,53 @@ def load_config(env=os.environ):
             return parse_config(handle.read())
     except FileNotFoundError:
         return dict(DEFAULTS)
+
+
+# --------------------------------------------------------------------- calibration
+
+# 1 g at the +-2 g range. The SH3001 can read a large constant offset on an axis
+# (0.8 g has been seen): without subtracting it, a tablet at rest looks turned.
+ONE_G = 16384
+
+
+def parse_offsets(text):
+    """'x, y, z' -> (x, y, z). Anything else -> (0, 0, 0)."""
+    try:
+        values = tuple(int(float(part)) for part in text.replace(",", " ").split())
+    except ValueError:
+        return (0, 0, 0)
+    return values if len(values) == 3 else (0, 0, 0)
+
+
+def load_offsets(env=os.environ):
+    try:
+        with open(calibration_path(env), encoding="utf-8") as handle:
+            return parse_offsets(handle.read())
+    except FileNotFoundError:
+        return (0, 0, 0)
+
+
+def offsets_from_samples(samples, previous=(0, 0, 0)):
+    """Offset of each axis = middle of the range it covered, raw readings in `samples`.
+
+    An axis counts only if it saw gravity both ways (a span of at least 1.5 g);
+    otherwise its previous offset is kept. Returns (offsets, [axis measured?]).
+    """
+    offsets = []
+    measured = []
+    for axis, old in zip(zip(*samples), previous):
+        low, high = min(axis), max(axis)
+        if high - low >= 1.5 * ONE_G:
+            offsets.append((high + low) // 2)
+            measured.append(True)
+        else:
+            offsets.append(old)
+            measured.append(False)
+    return tuple(offsets), measured
+
+
+def apply_offsets(reading, offsets):
+    return tuple(value - offset for value, offset in zip(reading, offsets))
 
 
 # ---------------------------------------------------------------------- orientation
@@ -273,17 +325,19 @@ def run(config):
     margin = float(config["margin"])
     min_tilt = float(config["min_tilt"])
     sensor = open_sensor(config)
+    offsets = load_offsets()
     debouncer = Debouncer(float(config["hold"]))
     side = None
     applied = None
     failures = 0
-    log("watching SH3001 on i2c-%s, orientations %s" % (config["i2c_bus"], config["orientations"]))
+    log("watching SH3001 on i2c-%s, orientations %s, offsets %s"
+        % (config["i2c_bus"], config["orientations"], offsets))
     while True:
         time.sleep(interval)
         if os.path.exists(lock_path()):
             continue
         try:
-            x, y, z = median_reading(sensor)
+            x, y, z = apply_offsets(median_reading(sensor), offsets)
             failures = 0
         except OSError as error:
             failures += 1
@@ -310,13 +364,38 @@ def run(config):
             log("wlr-randr failed: %s" % error)
 
 
+def calibrate(config, seconds=30):
+    sensor = open_sensor(config)
+    print("Hold the tablet upright and turn it slowly like a steering wheel, two full")
+    print("turns in %d seconds. (For the third axis, also lay it face up and face down.)" % seconds)
+    samples = []
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        samples.append(median_reading(sensor))
+        print("\r%2d s  x %6d  y %6d  z %6d" % ((end - time.monotonic(),) + samples[-1]), end="", flush=True)
+        time.sleep(0.1)
+    print()
+    offsets, measured = offsets_from_samples(samples, load_offsets())
+    for name, offset, ok in zip("xyz", offsets, measured):
+        print("  %s offset %6d  %s" % (name, offset, "measured" if ok else "not turned enough: kept"))
+    if not any(measured):
+        print("Nothing measured: the tablet was not turned.")
+        return 1
+    os.makedirs(os.path.dirname(calibration_path()), exist_ok=True)
+    with open(calibration_path(), "w", encoding="utf-8") as handle:
+        handle.write("%d, %d, %d\n" % offsets)
+    print("Saved in %s; restart the rotator (log out and in) to use it." % calibration_path())
+    return 0
+
+
 def probe(config):
     sensor = open_sensor(config)
+    offsets = load_offsets()
     mapping = parse_orientations(config["orientations"])
     print("Turn the tablet; Ctrl+C to stop. 'axis' is what goes in \"orientations\".")
     side = None
     while True:
-        x, y, z = median_reading(sensor)
+        x, y, z = apply_offsets(median_reading(sensor), offsets)
         side = dominant_side(x, y, z, side, float(config["margin"]), float(config["min_tilt"]))
         print("\rx %6d  y %6d  z %6d  tilt %3.0f°  axis %-3s -> %-8s" % (
             x, y, z, tilt_degrees(x, y, z), side or "?", mapping.get(side, "(unused)")), end="", flush=True)
@@ -327,9 +406,11 @@ def status(config):
     print("config:  %s%s" % (config_path(), "" if os.path.exists(config_path()) else " (missing, defaults)"))
     print("orientations: %s" % config["orientations"])
     print("locked:  %s" % ("yes" if os.path.exists(lock_path()) else "no"))
+    offsets = load_offsets()
+    print("offsets: %d, %d, %d%s" % (offsets + ("" if os.path.exists(calibration_path()) else "  (not calibrated)",)))
     try:
         sensor = open_sensor(config)
-        x, y, z = median_reading(sensor)
+        x, y, z = apply_offsets(median_reading(sensor), offsets)
         print("reading: x %d y %d z %d, tilt %.0f°, axis %s" % (
             x, y, z, tilt_degrees(x, y, z), dominant_side(x, y, z) or "?"))
     except (OSError, SystemExit) as error:
@@ -350,6 +431,8 @@ def main(argv):
             probe(config)
         except KeyboardInterrupt:
             print()
+    elif command == "calibrate":
+        return calibrate(config)
     elif command == "status":
         status(config)
     elif command == "lock":

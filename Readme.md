@@ -13,7 +13,7 @@ rewritten for current Raspberry Pi OS (Bookworm, Trixie), where the desktop is W
 | Install | as root, in `/usr/local` and `/etc/xdg/autostart`, edits `/boot/config.txt` | for the user, in `~/.local` and `~/.config/autostart`; I2C through `raspi-config` |
 | Behaviour | rotates as soon as an axis passes 45° | hysteresis, hold time, no change while lying flat, median of 5 readings |
 | Control | `stop`, `reset` | `lock` / `unlock`, `status`, `probe`, configurable orientations |
-| Calibration | min/max learned and stored | none needed: only the direction of gravity is used |
+| Calibration | min/max learned while running (a knock can spoil it) | explicit `calibrate` command, offsets stored in a file |
 | Tests | none | `python3 -m unittest discover -s tests` |
 
 ## Install
@@ -36,6 +36,18 @@ i2cdetect -y 1          # 36 must show up
 The SHIM is held on the GPIO pins by friction only. If `36` comes and goes, the data pins
 (3 and 5) are not making contact: press the SHIM down, or hold it in place with a 2x3 female
 header or by soldering it.
+
+## Calibration
+
+The SH3001 can read a large constant offset on one axis (0.8 g on the unit this was tested
+with): uncalibrated, a tablet at rest looks turned on its side. Do it once:
+
+```sh
+~/.local/bin/raspad-auto-rotator calibrate
+```
+
+and turn the tablet slowly like a steering wheel, two full turns in 30 seconds. The offsets go
+to `~/.config/raspad-auto-rotator/calibration`; log out and in to use them. `status` shows them.
 
 ## Configuration
 
