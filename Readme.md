@@ -8,7 +8,7 @@ rewritten for current Raspberry Pi OS (Bookworm, Trixie), where the desktop is W
 
 | | Original | This fork |
 |---|---|---|
-| Display | `xrandr` + `xinput`; a Wayland path that leaves the touch screen behind | `wlr-randr`; the touch follows the output through the compositor |
+| Display | `xrandr` + `xinput`; a Wayland path that leaves the touch screen behind | `wlr-randr`, and the touch turned with a libinput calibration matrix in labwc's `rc.xml` |
 | Sensor driver | `pip install` of `python-sh3001` from GitHub (refused by Debian's Python since Bookworm) | built in, on top of the packaged `python3-smbus2` |
 | Install | as root, in `/usr/local` and `/etc/xdg/autostart`, edits `/boot/config.txt` | for the user, in `~/.local` and `~/.config/autostart`; I2C through `raspi-config` |
 | Behaviour | rotates as soon as an axis passes 45° | hysteresis, hold time, no change while lying flat, median of 5 readings |
@@ -66,14 +66,23 @@ the tablet: use it if the screen turns the wrong way and swap the transforms in 
 
 ## Touch screen
 
-Nothing to do on Raspberry Pi OS: labwc turns the touch coordinates with the output when
-`~/.config/labwc/rc.xml` has
+labwc (0.20) does not turn the touch coordinates when the output is turned, even with
+`<touch mapToOutput="..."/>`: tap a corner and another corner answers. So at every rotation
+the rotator writes the matching libinput calibration matrix in `~/.config/labwc/rc.xml`
 
 ```xml
-<touch deviceName="ILITEK ILITEK-TP" mapToOutput="HDMI-A-1"/>
+<libinput>
+  <device category="touch">
+    <calibrationMatrix>0 -1 1 1 0 0</calibrationMatrix>
+  </device>
+</libinput>
 ```
 
-which the system writes by itself for the RasPad screen.
+and runs `labwc --reconfigure`. The rest of the file is kept. Two things learned the hard way:
+the category must be `touch` (a category with the device name is ignored for this setting),
+and the rotator must run inside the desktop session, where `LABWC_PID` is set.
+
+`touch = none` in the configuration leaves `rc.xml` alone.
 
 ## License
 

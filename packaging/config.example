@@ -19,5 +19,9 @@
 # Below this tilt from the table the tablet counts as lying flat: nothing changes.
 #min_tilt = 35
 
+# Touch screen: "labwc" writes the calibration matrix in labwc's rc.xml and reloads
+# labwc at every rotation; "none" leaves it alone.
+#touch = labwc
+
 #i2c_bus = 1
 #address = 0x36

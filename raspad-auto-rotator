@@ -2,10 +2,9 @@
 """RasPad Auto Rotator for Wayland (labwc, wlroots compositors).
 
 Reads the SH3001 accelerometer of the RasPad Accel SHIM over I2C and turns the
-screen with wlr-randr when the tablet is turned. The touch screen follows the
-output as long as the compositor maps it to that output (labwc:
-<touch deviceName="..." mapToOutput="HDMI-A-1"/> in rc.xml, which Raspberry Pi OS
-writes by itself).
+screen with wlr-randr when the tablet is turned. labwc does not turn the touch
+screen with the output, so the matching libinput calibration matrix is written to
+labwc's rc.xml (<libinput><device category="touch">) and labwc is told to reload.
 
 Commands:
   run            watch the sensor and rotate (default; started at login)
@@ -32,6 +31,9 @@ DEFAULTS = {
     "orientations": "+y:normal, +x:90, -y:180, -x:270",
     # Output to turn; empty = the first enabled output reported by wlr-randr.
     "output": "",
+    # How the touch screen is turned: "labwc" writes the calibration matrix to labwc's
+    # rc.xml and reloads labwc; "none" leaves the touch alone.
+    "touch": "labwc",
     "i2c_bus": "1",
     "address": "0x36",
     # Seconds between readings, and how long a new orientation must hold.
@@ -312,6 +314,86 @@ def wlr_randr(args=()):
     return subprocess.run(["wlr-randr", *args], capture_output=True, text=True, check=True).stdout
 
 
+# --------------------------------------------------------------------------- touch
+
+# libinput calibration matrix that turns the touch coordinates like the output.
+TOUCH_MATRIX = {
+    "normal": "1 0 0 0 1 0",
+    "90": "0 -1 1 1 0 0",
+    "180": "-1 0 1 0 -1 1",
+    "270": "0 1 0 -1 0 1",
+}
+
+MINIMAL_RC = '<?xml version="1.0"?>\n<labwc_config>\n</labwc_config>\n'
+
+
+def labwc_rc_path(env=os.environ):
+    base = env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME", "/"), ".config")
+    return os.path.join(base, "labwc", "rc.xml")
+
+
+def set_touch_matrix(xml_text, matrix):
+    """rc.xml with <libinput><device category="touch"><calibrationMatrix> set to
+    `matrix`; the rest of the file, comments included, is kept. Returns the text
+    unchanged when the matrix is already there.
+
+    labwc matches the calibration matrix by category "touch"; a category with the
+    device name is ignored (labwc 0.20).
+    """
+    import xml.etree.ElementTree as ET
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    root = ET.fromstring(xml_text, parser=parser)
+    namespace = root.tag[1:root.tag.index("}")] if root.tag.startswith("{") else ""
+    if namespace:
+        ET.register_namespace("", namespace)
+
+    def tag(name):
+        return "{%s}%s" % (namespace, name) if namespace else name
+
+    libinput = root.find(tag("libinput"))
+    if libinput is None:
+        libinput = ET.SubElement(root, tag("libinput"))
+    device = None
+    for candidate in libinput.findall(tag("device")):
+        if candidate.get("category") == "touch":
+            device = candidate
+    if device is None:
+        device = ET.SubElement(libinput, tag("device"))
+        device.set("category", "touch")
+    element = device.find(tag("calibrationMatrix"))
+    if element is not None and (element.text or "").split() == matrix.split():
+        return xml_text
+    if element is None:
+        element = ET.SubElement(device, tag("calibrationMatrix"))
+    element.text = matrix
+    ET.indent(root)
+    return '<?xml version="1.0"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def turn_touch(transform, env=os.environ):
+    """Write the matrix for `transform` and make labwc reload. True if changed."""
+    matrix = TOUCH_MATRIX.get(transform)
+    if matrix is None:
+        return False
+    path = labwc_rc_path(env)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            current = handle.read()
+    except FileNotFoundError:
+        current = MINIMAL_RC
+    updated = set_touch_matrix(current, matrix)
+    if updated == current:
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".rotator-tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(updated)
+    os.replace(temporary, path)
+    subprocess.run(["labwc", "--reconfigure"], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
 # ---------------------------------------------------------------------------- main
 
 def log(message):
@@ -359,9 +441,11 @@ def run(config):
             if outputs[output]["transform"] != transform:
                 subprocess.run(rotate_command(output, transform), check=True)
                 log("%s -> %s %s" % (stable, output, transform))
+            if config["touch"] == "labwc" and turn_touch(transform):
+                log("touch -> %s" % TOUCH_MATRIX[transform])
             applied = stable
-        except (OSError, subprocess.CalledProcessError) as error:
-            log("wlr-randr failed: %s" % error)
+        except (OSError, subprocess.CalledProcessError, SyntaxError) as error:
+            log("rotation failed: %s" % error)
 
 
 def calibrate(config, seconds=30):

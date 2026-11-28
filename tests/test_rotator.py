@@ -211,5 +211,68 @@ class Screen(unittest.TestCase):
                          ["wlr-randr", "--output", "HDMI-A-1", "--transform", "270"])
 
 
+RC_XML = """<?xml version="1.0"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <!-- keep me -->
+  <libinput>
+    <device category="default">
+      <pointerSpeed>0.000000</pointerSpeed>
+    </device>
+  </libinput>
+  <touch deviceName="ILITEK ILITEK-TP" mapToOutput="HDMI-A-1" mouseEmulation="yes"/>
+</openbox_config>
+"""
+
+
+class Touch(unittest.TestCase):
+    def matrix_of(self, xml_text):
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(xml_text)
+        ns = root.tag[:root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+        found = [d.find(ns + "calibrationMatrix").text for d in root.iter(ns + "device") if d.get("category") == "touch"]
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def test_matrices_are_rotations(self):
+        # Corners of the unit square, turned by each matrix, stay corners; 90 then 270 is identity.
+        def apply(matrix, point):
+            a, b, c, d, e, f = (float(v) for v in matrix.split())
+            return (a * point[0] + b * point[1] + c, d * point[0] + e * point[1] + f)
+        self.assertEqual(apply(rotator.TOUCH_MATRIX["normal"], (0.2, 0.7)), (0.2, 0.7))
+        # Measured on a RasPad 3 at transform 90: raw (0,1) must become (0,0), raw (0,0) -> (1,0).
+        self.assertEqual(apply(rotator.TOUCH_MATRIX["90"], (0, 1)), (0, 0))
+        self.assertEqual(apply(rotator.TOUCH_MATRIX["90"], (0, 0)), (1, 0))
+        self.assertEqual(apply(rotator.TOUCH_MATRIX["90"], (1, 0)), (1, 1))
+        self.assertEqual(apply(rotator.TOUCH_MATRIX["180"], (0, 0)), (1, 1))
+        point = apply(rotator.TOUCH_MATRIX["270"], apply(rotator.TOUCH_MATRIX["90"], (0.2, 0.7)))
+        self.assertAlmostEqual(point[0], 0.2)
+        self.assertAlmostEqual(point[1], 0.7)
+        self.assertEqual(sorted(rotator.TOUCH_MATRIX), ["180", "270", "90", "normal"])
+
+    def test_adds_touch_category_and_keeps_the_rest(self):
+        out = rotator.set_touch_matrix(RC_XML, "0 -1 1 1 0 0")
+        self.assertEqual(self.matrix_of(out), "0 -1 1 1 0 0")
+        self.assertIn("<!-- keep me -->", out)
+        self.assertIn('mapToOutput="HDMI-A-1"', out)
+        self.assertIn("<pointerSpeed>0.000000</pointerSpeed>", out)
+        self.assertIn('xmlns="http://openbox.org/3.4/rc"', out)
+        self.assertNotIn("ns0:", out)
+
+    def test_updates_in_place_and_is_idempotent(self):
+        once = rotator.set_touch_matrix(RC_XML, "0 -1 1 1 0 0")
+        twice = rotator.set_touch_matrix(once, "-1 0 1 0 -1 1")
+        self.assertEqual(self.matrix_of(twice), "-1 0 1 0 -1 1")
+        self.assertEqual(twice.count("calibrationMatrix>"), 2)
+        self.assertIs(rotator.set_touch_matrix(twice, "-1 0 1 0 -1 1"), twice)
+
+    def test_file_without_namespace_or_libinput(self):
+        out = rotator.set_touch_matrix(rotator.MINIMAL_RC, "0 1 0 -1 0 1")
+        self.assertEqual(self.matrix_of(out), "0 1 0 -1 0 1")
+        self.assertIn("<labwc_config>", out)
+
+    def test_rc_path(self):
+        self.assertEqual(rotator.labwc_rc_path({"HOME": "/home/u"}), "/home/u/.config/labwc/rc.xml")
+
+
 if __name__ == "__main__":
     unittest.main()
