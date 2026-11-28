@@ -1,42 +1,68 @@
-# RasPad Auto Rotator
+# RasPad Auto Rotator — Wayland
 
-A simple script for auto rotating RasPad display with Accel SHIM
+Turns the screen of a [RasPad](https://raspad.com) when the tablet is turned, reading the
+accelerometer (SH3001) of the Accel SHIM on the GPIO header.
 
-## Compatiable
+This is a fork of [raspad-tablet/raspad-auto-rotator](https://github.com/raspad-tablet/raspad-auto-rotator)
+rewritten for current Raspberry Pi OS (Bookworm, Trixie), where the desktop is Wayland (labwc):
 
-Currently supports:
-
-- Raspberry Pi OS
-- Twister OS
-- Ubuntu Desktop 21.04
+| | Original | This fork |
+|---|---|---|
+| Display | `xrandr` + `xinput`; a Wayland path that leaves the touch screen behind | `wlr-randr`; the touch follows the output through the compositor |
+| Sensor driver | `pip install` of `python-sh3001` from GitHub (refused by Debian's Python since Bookworm) | built in, on top of the packaged `python3-smbus2` |
+| Install | as root, in `/usr/local` and `/etc/xdg/autostart`, edits `/boot/config.txt` | for the user, in `~/.local` and `~/.config/autostart`; I2C through `raspi-config` |
+| Behaviour | rotates as soon as an axis passes 45° | hysteresis, hold time, no change while lying flat, median of 5 readings |
+| Control | `stop`, `reset` | `lock` / `unlock`, `status`, `probe`, configurable orientations |
+| Calibration | min/max learned and stored | none needed: only the direction of gravity is used |
+| Tests | none | `python3 -m unittest discover -s tests` |
 
 ## Install
 
-```bash
-git clone https://github.com/raspad-tablet/raspad-auto-rotator
+```sh
+git clone -b wayland https://github.com/manzolo/raspad-auto-rotator
 cd raspad-auto-rotator
-sudo python3 install.py
+./install.sh --deps
 ```
 
-## Uninstall
+It starts at the next login. To try it right away: `~/.local/bin/raspad-auto-rotator run`.
 
-```bash
-cd raspad-auto-rotator
-sudo python3 uninstall.py
+## Is the SHIM seen?
+
+```sh
+~/.local/bin/raspad-auto-rotator status
+i2cdetect -y 1          # 36 must show up
 ```
 
-## Usage
+The SHIM is held on the GPIO pins by friction only. If `36` comes and goes, the data pins
+(3 and 5) are not making contact: press the SHIM down, or hold it in place with a 2x3 female
+header or by soldering it.
 
-After installation, it might prompt to reboot, if so, reboot it, and the auto rotation will work. If no reboot prompt. the auto rotation also works right after installation finished.
+## Configuration
 
-## Calibration
+`~/.config/raspad-auto-rotator/config` ([example](packaging/config.example)):
 
-After first install, some angle may not trigger the auto rotation, Try filp to the opposet side for about a second, and filp back, it will automatically calibrate it self. Or do a standard calibration move, rotate the RasPad in all 3 axis for 720 degree slowly, it will also calibrate itself.
-
-Sometimes, no matter how you rotate and calibrate it, it just don't work in some angle, if that happened, try to reset the calibration with command:
-
-```bash
-raspad-auto-rotate reset
+```ini
+# landscape only, both ways up
+orientations = +y:normal, -y:180
+hold = 1.0
 ```
 
-After this command runs, calibrateion resets and auto rotator restarts itself. Now try recalibrate it as mention above.
+`raspad-auto-rotator probe` prints the readings and the axis that feels gravity while you turn
+the tablet: use it if the screen turns the wrong way and swap the transforms in `orientations`.
+
+`raspad-auto-rotator lock` keeps the current orientation until `unlock`.
+
+## Touch screen
+
+Nothing to do on Raspberry Pi OS: labwc turns the touch coordinates with the output when
+`~/.config/labwc/rc.xml` has
+
+```xml
+<touch deviceName="ILITEK ILITEK-TP" mapToOutput="HDMI-A-1"/>
+```
+
+which the system writes by itself for the RasPad screen.
+
+## License
+
+GPL-3.0, as the original.

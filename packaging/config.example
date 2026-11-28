@@ -1,0 +1,23 @@
+# RasPad Auto Rotator: ~/.config/raspad-auto-rotator/config
+# Every key is optional. "key = value", one per line.
+
+# Axis of the sensor that feels gravity -> screen transform (wlr-randr names:
+# normal, 90, 180, 270). `raspad-auto-rotator probe` shows the axis while you turn
+# the tablet. Leave an entry out to never use that orientation:
+#orientations = +y:normal, -y:180
+#orientations = +y:normal, +x:90, -y:180, -x:270
+
+# Output to turn. Default: the first enabled output.
+#output = HDMI-A-1
+
+# Seconds a new orientation must hold before the screen turns.
+#hold = 1.0
+
+# Degrees past the boundary between two orientations before switching.
+#margin = 15
+
+# Below this tilt from the table the tablet counts as lying flat: nothing changes.
+#min_tilt = 35
+
+#i2c_bus = 1
+#address = 0x36

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RasPad Auto Rotator
+Comment=Turns the screen when the RasPad is turned
+Exec=@BINDIR@/raspad-auto-rotator run
+Terminal=false
+NoDisplay=true

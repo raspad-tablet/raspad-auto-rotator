@@ -1,247 +1,370 @@
 #!/usr/bin/env python3
-from sh3001 import Sh3001
+"""RasPad Auto Rotator for Wayland (labwc, wlroots compositors).
 
-import time
-from math import asin
+Reads the SH3001 accelerometer of the RasPad Accel SHIM over I2C and turns the
+screen with wlr-randr when the tablet is turned. The touch screen follows the
+output as long as the compositor maps it to that output (labwc:
+<touch deviceName="..." mapToOutput="HDMI-A-1"/> in rc.xml, which Raspberry Pi OS
+writes by itself).
+
+Commands:
+  run            watch the sensor and rotate (default; started at login)
+  probe          print the readings and the axis that feels gravity, to set "orientations"
+  lock | unlock  stop / resume rotating (the running instance reads the lock file)
+  status         show configuration, lock and the current reading
+"""
+
 import math
-import sys
-from sh3001.filedb import fileDB
 import os
-# import configparser
+import subprocess
+import sys
+import time
 
-USER = os.environ.get('USER')
-HOME = os.environ.get('HOME')
-CONFIG_FOLDER = '/home/%s/.raspad-auto-rotator' % USER
-CONFIG_FILE = '%s/config' % CONFIG_FOLDER
+# --------------------------------------------------------------------------- config
 
-sensor = Sh3001(db=CONFIG_FILE)
-db = fileDB(db=CONFIG_FILE)
-debug = False
-session_type = None
+DEFAULTS = {
+    # Axis of the sensor that feels gravity -> wlr-randr transform. The default is
+    # the mapping of SunFounder's rotator for the Accel SHIM on the GPIO header of a
+    # RasPad 3 (+y normal, -y inverted, +x left = 90, -x right = 270). Leave an
+    # entry out to never use that orientation, e.g. "+y:normal, -y:180" for
+    # landscape only. `raspad-auto-rotator probe` shows the axis while you turn it.
+    "orientations": "+y:normal, +x:90, -y:180, -x:270",
+    # Output to turn; empty = the first enabled output reported by wlr-randr.
+    "output": "",
+    "i2c_bus": "1",
+    "address": "0x36",
+    # Seconds between readings, and how long a new orientation must hold.
+    "interval": "0.3",
+    "hold": "1.0",
+    # Degrees the tablet must lean past the boundary between two orientations.
+    "margin": "15",
+    # Below this tilt from the table (degrees) the tablet counts as lying flat and
+    # nothing changes.
+    "min_tilt": "35",
+}
 
-def run_command(cmd=""):
-    import subprocess
-    if debug:
-        print("run_command: %s" % cmd)
-    p = subprocess.Popen(
-        cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    result = p.stdout.read().decode('utf-8')
-    status = p.poll()
-    if debug:
-        print("run_command: status: %s" % status)
-        print("run_command: result: %s" % result)
-    return status, result
+TRANSFORMS = ("normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270")
+SIDES = ("+x", "-x", "+y", "-y")
 
-def usage():
-    print("Usage raspad-auto-rotator")
-    print("    reset      To reset calibration values")
-    print("    stop       To stop auto rotator")
-    print("")
-    quit()
 
-def x11_rotate(rotation):
-    touch = {
-        "normal": "1 0 0 0 1 0 0 0 1",
-        "left": "0 -1 1 1 0 0 0 0 1",
-        "right": "0 1 0 -1 0 1 0 0 1",
-        "inverted": "-1 0 1 0 -1 1 0 0 1",
-    }
-    commands = [
-        f"DISPLAY=:0 xrandr --output HDMI-1 --rotate {rotation}",
-        f"DISPLAY=:0 xinput --set-prop 'ILITEK ILITEK-TP' 'Coordinate Transformation Matrix' {touch[rotation]}",
-        f"DISPLAY=:0 xinput --set-prop 'HID 222a:0001' 'Coordinate Transformation Matrix' {touch[rotation]}",
-    ]
-    for command in commands:
-        run_command(command)
+def config_dir(env=os.environ):
+    base = env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME", "/"), ".config")
+    return os.path.join(base, "raspad-auto-rotator")
 
-def wayland_rotate(rotation):
-    angles = {
-        "normal": "normal",
-        "left": "90",
-        "right": "270",
-        "inverted": "180",
-    }
-    command = f"wlr-randr --output HDMI-A-1 --transform {angles[rotation]}"
-    run_command(command)
-    # wayland_rotrate_touch(rotation)
 
-# def lsusb():
-#     _, result = run_command("lsusb")
-#     lines = result.strip().split("\n")
-#     result = []
-#     for line in lines:
-#         data = line.split(' ')
-#         print(data)
-#         pidvid = data[5]
-#         name = " ".join(data[6:])
-#         result.append((pidvid, name))
-#     return result
+def config_path(env=os.environ):
+    return env.get("RASPAD_ROTATOR_CONFIG") or os.path.join(config_dir(env), "config")
 
-# def wayland_rotrate_touch(rotation):
-#     # get touch device name
-#     AVAILABLE_DEVICES = [
-#         "222a:0001"
-#     ]
-#     touch_device = ""
-#     result = lsusb()
-#     for item in result:
-#         if item[0] in AVAILABLE_DEVICES:
-#             touch_device = item[1]
-#             break
-#     else:
-#         print("No touch device found")
-#         return
 
-#     # check if wayfire.ini exists
-#     if not os.path.exists(f"{HOME}/.config/wayfire/wayfire.ini"):
-#         print("wayfire.ini not found")
-#         # check if wayfire folder exists
-#         if not os.path.exists(f"{HOME}.config/wayfire"):
-#             os.mkdir(f"{HOME}/.config/wayfire")
-#         # create wayfire.ini
-#         with open(f"{HOME}/.config/wayfire/wayfire.ini", "w") as f:
-#             f.write(f"[input-device:{touch_device}]\n")
-#             f.write(f"transform=0\n")
+def lock_path(env=os.environ):
+    base = env.get("XDG_RUNTIME_DIR") or config_dir(env)
+    return os.path.join(base, "raspad-auto-rotator.lock")
 
-#     angles = {
-#         "normal": "0",
-#         "left": "90",
-#         "right": "270",
-#         "inverted": "180",
-#     }
-#     config = configparser.ConfigParser()
-#     config.read(f"{HOME}/.config/wayfire/wayfire.ini")
-#     session = f"input-device:{touch_device}"
-#     if session not in config.sections():
-#         config.add_section(session)
-#     config.set(session, "transform", angles[rotation])
-#     with open(f"{HOME}/.config/wayfire/wayfire.ini", 'w') as configfile:
-#         config.write(configfile)
 
-def rotate(rotation):
-    if session_type == "x11":
-        x11_rotate(rotation)
-    elif session_type == "wayland":
-        wayland_rotate(rotation)
-
-def check_session_type():
-    _, session_ids = run_command("loginctl list-sessions --no-legend | awk '{print $1}'")
-    session_ids = session_ids.split("\n")
-    for session_id in session_ids:
-        if session_id == "":
+def parse_config(text):
+    """'key = value' lines; '#' starts a comment line. Unknown keys are kept."""
+    values = dict(DEFAULTS)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
             continue
-        _, session_type = run_command("loginctl show-session %s -p Type --no-legend" % session_id)
-        session_type = session_type.split("=")[1].strip()
-        print(f"session {session_id} type: {session_type}")
-        if session_type == "x11":
-            return "x11"
-        if session_type == "wayland":
-            return "wayland"
+        key, value = line.split("=", 1)
+        values[key.strip().lower()] = value.strip()
+    return values
 
-def main():
-    global session_type
-    current_rotation = None
-    last_rotation = None
-    rotate_angle = db.get("rotate_angle", "90")
-    session_type = check_session_type()
-    if session_type is None:
-        print("No session found")
-        quit()
 
+def parse_orientations(text):
+    """'+y:normal, +x:90' -> {'+y': 'normal', '+x': '90'}. Raises ValueError."""
+    mapping = {}
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError("orientation without ':': %r" % item)
+        side, transform = (part.strip() for part in item.split(":", 1))
+        if side not in SIDES:
+            raise ValueError("unknown axis %r (use one of %s)" % (side, ", ".join(SIDES)))
+        if transform not in TRANSFORMS:
+            raise ValueError("unknown transform %r (use one of %s)" % (transform, ", ".join(TRANSFORMS)))
+        mapping[side] = transform
+    if not mapping:
+        raise ValueError("no orientation configured")
+    return mapping
+
+
+def load_config(env=os.environ):
+    try:
+        with open(config_path(env), encoding="utf-8") as handle:
+            return parse_config(handle.read())
+    except FileNotFoundError:
+        return dict(DEFAULTS)
+
+
+# ---------------------------------------------------------------------- orientation
+
+# Direction of each axis in the plane of the screen (degrees).
+SIDE_ANGLE = {"+x": 0.0, "+y": 90.0, "-x": 180.0, "-y": 270.0}
+
+
+def tilt_degrees(x, y, z):
+    """How far the screen is from lying flat: 0 = on the table, 90 = upright."""
+    return math.degrees(math.atan2(math.hypot(x, y), abs(z)))
+
+
+def angular_distance(a, b):
+    d = abs(a - b) % 360.0
+    return 360.0 - d if d > 180.0 else d
+
+
+def dominant_side(x, y, z, current=None, margin=15.0, min_tilt=35.0, sides=SIDES):
+    """Axis, among `sides`, along which the reading (gravity) mostly lies.
+
+    Keeps `current` when the tablet lies flat, when the reading is not clearly
+    past the boundary towards another axis (hysteresis of `margin` degrees), or
+    when there is no reading at all. Returns None only when nothing is known.
+    """
+    if not sides:
+        return current
+    if x == 0 and y == 0 and z == 0:
+        return current
+    if tilt_degrees(x, y, z) < min_tilt:
+        return current
+    angle = math.degrees(math.atan2(y, x)) % 360.0
+    best = min(sides, key=lambda side: angular_distance(angle, SIDE_ANGLE[side]))
+    if current is None or current not in sides or best == current:
+        return best
+    # The boundary sits where both axes are equally far; switch only `margin`
+    # degrees beyond it.
+    if angular_distance(angle, SIDE_ANGLE[current]) - angular_distance(angle, SIDE_ANGLE[best]) >= 2 * margin:
+        return best
+    return current
+
+
+class Debouncer:
+    """A new value must stay the same for `hold` seconds before it is accepted."""
+
+    def __init__(self, hold):
+        self.hold = hold
+        self.value = None
+        self.candidate = None
+        self.since = None
+
+    def update(self, value, now):
+        if value == self.value:
+            self.candidate = None
+            return self.value
+        if value != self.candidate:
+            self.candidate = value
+            self.since = now
+        if now - self.since >= self.hold:
+            self.value = value
+            self.candidate = None
+        return self.value
+
+
+# -------------------------------------------------------------------------- sensor
+
+class SH3001:
+    """Accelerometer part of the SH3001 IMU (Senodia), as on the Accel SHIM."""
+
+    CHIP_ID_REG = 0x0F
+    CHIP_ID = 0x61
+    ACC_DATA = 0x00          # X, Y, Z: 16 bit, little endian, two's complement
+    ACC_CONF0 = 0x22         # bit 0: digital filter
+    ACC_CONF1 = 0x23         # output data rate
+    ACC_CONF2 = 0x25         # range
+    ODR_63HZ = 0x04
+    RANGE_2G = 0x05
+
+    def __init__(self, bus, address=0x36):
+        self.bus = bus
+        self.address = address
+
+    def check(self):
+        chip = self.bus.read_byte_data(self.address, self.CHIP_ID_REG)
+        if chip != self.CHIP_ID:
+            raise OSError("no SH3001 at 0x%02x (chip id 0x%02x, expected 0x%02x)"
+                          % (self.address, chip, self.CHIP_ID))
+
+    def setup(self):
+        self.check()
+        conf0 = self.bus.read_byte_data(self.address, self.ACC_CONF0)
+        self.bus.write_byte_data(self.address, self.ACC_CONF0, conf0 | 0x01)
+        self.bus.write_byte_data(self.address, self.ACC_CONF1, self.ODR_63HZ)
+        self.bus.write_byte_data(self.address, self.ACC_CONF2, self.RANGE_2G)
+
+    @staticmethod
+    def decode(raw):
+        def signed(lsb, msb):
+            value = lsb | (msb << 8)
+            return value - 0x10000 if value & 0x8000 else value
+        return tuple(signed(raw[i], raw[i + 1]) for i in (0, 2, 4))
+
+    def read(self):
+        return self.decode(self.bus.read_i2c_block_data(self.address, self.ACC_DATA, 6))
+
+
+def median_reading(sensor, samples=5):
+    """Median of a few readings per axis: one bad sample does not turn the screen."""
+    readings = [sensor.read() for _ in range(samples)]
+    return tuple(sorted(axis)[len(axis) // 2] for axis in zip(*readings))
+
+
+def open_sensor(config):
+    try:
+        from smbus2 import SMBus
+    except ImportError:
+        sys.exit("python3-smbus2 is missing: sudo apt install python3-smbus2")
+    bus_number = int(config["i2c_bus"])
+    if not os.path.exists("/dev/i2c-%d" % bus_number):
+        sys.exit("/dev/i2c-%d does not exist: turn I2C on (sudo raspi-config nonint do_i2c 0)" % bus_number)
+    sensor = SH3001(SMBus(bus_number), int(config["address"], 0))
+    sensor.setup()
+    return sensor
+
+
+# -------------------------------------------------------------------------- screen
+
+def parse_wlr_randr(text):
+    """Outputs of `wlr-randr`: {name: {'enabled': bool, 'transform': str}}."""
+    outputs = {}
+    name = None
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            name = line.split()[0]
+            outputs[name] = {"enabled": True, "transform": "normal"}
+        elif name:
+            stripped = line.strip()
+            if stripped.startswith("Enabled:"):
+                outputs[name]["enabled"] = stripped.split(":", 1)[1].strip() == "yes"
+            elif stripped.startswith("Transform:"):
+                outputs[name]["transform"] = stripped.split(":", 1)[1].strip()
+    return outputs
+
+
+def pick_output(outputs, wanted=""):
+    if wanted:
+        return wanted if wanted in outputs else None
+    for name, info in outputs.items():
+        if info["enabled"]:
+            return name
+    return None
+
+
+def rotate_command(output, transform):
+    return ["wlr-randr", "--output", output, "--transform", transform]
+
+
+def wlr_randr(args=()):
+    return subprocess.run(["wlr-randr", *args], capture_output=True, text=True, check=True).stdout
+
+
+# ---------------------------------------------------------------------------- main
+
+def log(message):
+    print(time.strftime("%H:%M:%S"), message, flush=True)
+
+
+def run(config):
+    mapping = parse_orientations(config["orientations"])
+    sides = tuple(mapping)
+    interval = float(config["interval"])
+    margin = float(config["margin"])
+    min_tilt = float(config["min_tilt"])
+    sensor = open_sensor(config)
+    debouncer = Debouncer(float(config["hold"]))
+    side = None
+    applied = None
+    failures = 0
+    log("watching SH3001 on i2c-%s, orientations %s" % (config["i2c_bus"], config["orientations"]))
     while True:
+        time.sleep(interval)
+        if os.path.exists(lock_path()):
+            continue
         try:
-            # Peek filter
-            data_list = [[], [], []]
-            for _ in range(10):
-                data = sensor._sh3001_getimudata()[0]
-                for i in range(3):
-                    data_list[i].append(data[i])
-            acc_data = []
-            for axis in data_list:
-                axis.remove(max(axis))
-                axis.remove(min(axis))
-                avg = sum(axis) / len(axis)
-                acc_data.append(avg)
-            # Peek filter end
-
-            acc_max = list(map(max, sensor.acc_max, acc_data))
-            acc_min = list(map(min, sensor.acc_min, acc_data))
-            acc_offset = list(map(lambda a, b: (a + b)/2, acc_max, acc_min))
-            if acc_offset != sensor.acc_offset:
-                sensor.acc_max = acc_max
-                sensor.acc_min = acc_min
-                sensor.acc_offset = acc_offset
-                sensor.set_offset()
-            acc_data = [(acc_data[i] - sensor.acc_offset[i]) for i in range(len(acc_data))]
-            if debug:
-                 print('\033[K\racc_offset: %s   acc_data: %s' % (sensor.acc_offset, acc_data), end="", flush=True)
-
-        except IOError:
-            print("read module error.")
+            x, y, z = median_reading(sensor)
+            failures = 0
+        except OSError as error:
+            failures += 1
+            if failures in (1, 10) or failures % 100 == 0:
+                log("sensor read failed (%d): %s" % (failures, error))
             time.sleep(1)
             continue
-        acc_data = [max(-2046, min(2046, i)) for i in acc_data]
-        current_angle_x = (asin(acc_data[0] / 2046.0)) / math.pi * 180
-        current_angle_y = (asin(acc_data[1] / 2046.0)) / math.pi * 180
-        time.sleep(0.1)
-        if current_angle_y > 45:
-            current_rotation = "normal"
-        elif current_angle_y < -45:
-            current_rotation = "inverted"
-        elif rotate_angle == "90":
-            if current_angle_x > 45:
-                current_rotation = "left"
-            elif current_angle_x < -45:
-                current_rotation = "right"
-        
-        if (current_rotation != last_rotation) and (current_rotation is not None):
-            last_rotation = current_rotation
-            rotate(current_rotation)
-        time.sleep(1)
-
-def stop():
-    _, result = run_command("ps aux | grep 'raspad-auto-rotator'")
-    pids = []
-    for line in result.split("\n"):
-        if line == "":
+        side = dominant_side(x, y, z, side, margin, min_tilt, sides)
+        stable = debouncer.update(side, time.monotonic())
+        if stable is None or stable == applied:
             continue
-        line = line.split(' ')
-        if "grep" in line:
-            continue
-        if "reset" in line:
-            continue
-        while True:
-            line.remove("")
-            if "" not in line:
-                break
-        if len(line) == 0:
-            continue
-        if line[10] != "python3":
-            continue
-        pids.append(line[1])
-    if len(pids) > 0:
-        pids = " ".join(pids)
-        run_command("sudo kill %s" % pids)
+        try:
+            outputs = parse_wlr_randr(wlr_randr())
+            output = pick_output(outputs, config["output"])
+            if output is None:
+                log("no output to rotate")
+                continue
+            transform = mapping[stable]
+            if outputs[output]["transform"] != transform:
+                subprocess.run(rotate_command(output, transform), check=True)
+                log("%s -> %s %s" % (stable, output, transform))
+            applied = stable
+        except (OSError, subprocess.CalledProcessError) as error:
+            log("wlr-randr failed: %s" % error)
 
-def restart():
-    stop()
-    os.system("/usr/local/bin/raspad-auto-rotator 2>&1 1>/dev/null &")
 
-skip = False
+def probe(config):
+    sensor = open_sensor(config)
+    mapping = parse_orientations(config["orientations"])
+    print("Turn the tablet; Ctrl+C to stop. 'axis' is what goes in \"orientations\".")
+    side = None
+    while True:
+        x, y, z = median_reading(sensor)
+        side = dominant_side(x, y, z, side, float(config["margin"]), float(config["min_tilt"]))
+        print("\rx %6d  y %6d  z %6d  tilt %3.0f°  axis %-3s -> %-8s" % (
+            x, y, z, tilt_degrees(x, y, z), side or "?", mapping.get(side, "(unused)")), end="", flush=True)
+        time.sleep(0.3)
 
-if __name__ == '__main__':
-    if len(sys.argv) >= 2:
-        if sys.argv[1] == "stop":
-            stop()
-            skip = True
-        elif sys.argv[1] == "reset":
-            run_command("rm %s" % CONFIG_FILE)
-            restart()
-            skip = True
-        elif sys.argv[1] == "debug":
-            debug = True
-        else:
-            usage()
 
-    if not skip:
-        main()
+def status(config):
+    print("config:  %s%s" % (config_path(), "" if os.path.exists(config_path()) else " (missing, defaults)"))
+    print("orientations: %s" % config["orientations"])
+    print("locked:  %s" % ("yes" if os.path.exists(lock_path()) else "no"))
+    try:
+        sensor = open_sensor(config)
+        x, y, z = median_reading(sensor)
+        print("reading: x %d y %d z %d, tilt %.0f°, axis %s" % (
+            x, y, z, tilt_degrees(x, y, z), dominant_side(x, y, z) or "?"))
+    except (OSError, SystemExit) as error:
+        print("sensor:  %s" % error)
+
+
+def main(argv):
+    command = argv[1] if len(argv) > 1 else "run"
+    config = load_config()
+    try:
+        parse_orientations(config["orientations"])
+    except ValueError as error:
+        sys.exit("%s: orientations: %s" % (config_path(), error))
+    if command == "run":
+        run(config)
+    elif command == "probe":
+        try:
+            probe(config)
+        except KeyboardInterrupt:
+            print()
+    elif command == "status":
+        status(config)
+    elif command == "lock":
+        os.makedirs(os.path.dirname(lock_path()), exist_ok=True)
+        open(lock_path(), "w").close()
+        print("rotation locked")
+    elif command == "unlock":
+        if os.path.exists(lock_path()):
+            os.remove(lock_path())
+        print("rotation unlocked")
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
